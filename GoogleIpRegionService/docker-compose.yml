@@ -1,0 +1,6 @@
+services:
+  worker:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./state.json:/app/state.json

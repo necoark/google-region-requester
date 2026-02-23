@@ -1,0 +1,120 @@
+using Microsoft.Playwright;
+
+namespace GoogleIpRegionService;
+
+public class Worker(ILogger<Worker> logger, IConfiguration configuration) : BackgroundService
+{
+    private const int IntervalHours = 5;
+    private const string DestinationUrl = "https://support.google.com/websearch/workflow/9308722?hl=ru";
+    private const string CookieDomain = ".google.com";
+    private const string StorageStatePath = "state.json";
+    private const string UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            logger.LogInformation("Worker running at: {Time}", DateTimeOffset.Now);
+
+            try
+            {
+                await SubmitRequestAsync();
+                logger.LogInformation("Confirmation received: message sent successfully");
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to submit request");
+            }
+
+            await Task.Delay(TimeSpan.FromHours(IntervalHours), stoppingToken);
+        }
+    }
+
+    private async Task SubmitRequestAsync()
+    {
+        var ipAddress = configuration["ipAddress"]
+                        ?? throw new InvalidOperationException("ipAddress is not configured in appsettings.json");
+
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            Headless = true
+        });
+
+        var context = File.Exists(StorageStatePath)
+            ? await browser.NewContextAsync(new() { StorageStatePath = StorageStatePath, UserAgent = UserAgent })
+            : await CreateContextFromCookiesAsync(browser);
+
+        try
+        {
+            var page = await context.NewPageAsync();
+            await page.GotoAsync(DestinationUrl);
+            var restartButton = page.Locator("text=Начать с начала");
+            if (await restartButton.IsVisibleAsync())
+            {
+                await restartButton.ClickAsync();
+            }
+            await Task.Delay(4000);
+
+            await page.Locator(".widget__select.sc-select").First.ClickAsync();
+            //почему-то выбирается руанда по локатору, пришлось js использовать
+            await page.EvaluateAsync(@"() => {
+                const items = document.querySelectorAll('ol[role=""listbox""] > li[role=""option""]');
+                for (const item of items) {
+                    if (item.textContent.trim() === 'Россия') {
+                        item.click();
+                        break;
+                    }
+                }
+            }");
+            await page.FillAsync("input.widget__text-input", ipAddress);
+            await Task.Delay(2000);
+
+            await page.Locator("sc-shared-material-button button", new() { HasTextString = "Продолжить" }).ClickAsync();
+
+            var confirmation = page.Locator("text=Сообщение отправлено");
+            await confirmation.WaitForAsync(new() { Timeout = 15000 });
+        }
+        finally
+        {
+            await context.StorageStateAsync(new() { Path = StorageStatePath });
+            logger.LogInformation("Browser state saved to {Path}", StorageStatePath);
+        }
+    }
+
+    private async Task<IBrowserContext> CreateContextFromCookiesAsync(IBrowser browser)
+    {
+        var cookieString = configuration["GoogleCookies"]
+                           ?? throw new InvalidOperationException(
+                               "GoogleCookies is required for first run (state.json not found)");
+
+        logger.LogInformation("First run: loading cookies from appsettings.json");
+
+        var cookies = ParseCookies(cookieString);
+        var context = await browser.NewContextAsync(new() { UserAgent = UserAgent });
+        await context.AddCookiesAsync(cookies);
+        return context;
+    }
+
+    private static IEnumerable<Cookie> ParseCookies(string cookieString)
+    {
+        return cookieString
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(pair =>
+            {
+                var separatorIndex = pair.IndexOf('=');
+                if (separatorIndex < 1)
+                    throw new FormatException($"Invalid cookie format: '{pair}'");
+
+                var name = pair[..separatorIndex].Trim();
+                return new Cookie
+                {
+                    Name = name,
+                    Value = pair[(separatorIndex + 1)..],
+                    Domain = CookieDomain,
+                    Path = "/",
+                    Secure = name.StartsWith("__Secure-") || name.StartsWith("__Host-")
+                };
+            });
+    }
+}
