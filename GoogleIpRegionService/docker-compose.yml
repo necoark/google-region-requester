@@ -3,4 +3,7 @@ services:
     build: .
     restart: unless-stopped
     volumes:
-      - ./state.json:/app/state.json
+      - playwright_data:/app/data
+
+volumes:
+  playwright_data:
