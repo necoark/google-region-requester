@@ -45,9 +45,10 @@ public class Worker(ILogger<Worker> logger, IConfiguration configuration) : Back
             ? await browser.NewContextAsync(new() { StorageStatePath = StorageStatePath, UserAgent = UserAgent })
             : await CreateContextFromCookiesAsync(browser);
 
+        var page = await context.NewPageAsync();
+
         try
         {
-            var page = await context.NewPageAsync();
             await page.GotoAsync(DestinationUrl);
             var restartButton = page.Locator("text=Начать с начала");
             if (await restartButton.IsVisibleAsync())
@@ -74,6 +75,19 @@ public class Worker(ILogger<Worker> logger, IConfiguration configuration) : Back
 
             var confirmation = page.Locator("text=Сообщение отправлено");
             await confirmation.WaitForAsync(new() { Timeout = 15000 });
+        }
+        catch (Exception ex)
+        {
+            string timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
+            string filePath = $"/app/data/error_screen_{timestamp}.png";
+
+            await page.ScreenshotAsync(new()
+            {
+                Path = filePath,
+                FullPage = true
+            });
+
+            throw;
         }
         finally
         {
