@@ -7,11 +7,24 @@ public class Worker(ILogger<Worker> logger, IConfiguration configuration) : Back
     private const int IntervalHours = 5;
     private const string DestinationUrl = "https://support.google.com/websearch/workflow/9308722?hl=ru";
     private const string CookieDomain = ".google.com";
-    private const string StorageStatePath = "state.json";
+    private const string StorageStatePath = "/app/data/state.json";
     private const string UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private IPlaywright? _playwright;
+    private IBrowser? _browser;
+    private IBrowserContext? _context;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _playwright = await Playwright.CreateAsync();
+        _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            Headless = true
+        });
+        _context = File.Exists(StorageStatePath)
+            ? await _browser.NewContextAsync(new() { StorageStatePath = StorageStatePath, UserAgent = UserAgent })
+            : await CreateContextFromCookiesAsync(_browser);
+
         while (!stoppingToken.IsCancellationRequested)
         {
             logger.LogInformation("Worker running at: {Time}", DateTimeOffset.Now);
@@ -30,22 +43,24 @@ public class Worker(ILogger<Worker> logger, IConfiguration configuration) : Back
         }
     }
 
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_context != null)
+        {
+            await _context.StorageStateAsync(new() { Path = StorageStatePath });
+            await _context.DisposeAsync();
+        }
+        if (_browser != null) await _browser.DisposeAsync();
+        _playwright?.Dispose();
+        await base.StopAsync(cancellationToken);
+    }
+
     private async Task SubmitRequestAsync()
     {
         var ipAddress = configuration["ipAddress"]
                         ?? throw new InvalidOperationException("ipAddress is not configured in appsettings.json");
 
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
-        {
-            Headless = true
-        });
-
-        var context = File.Exists(StorageStatePath)
-            ? await browser.NewContextAsync(new() { StorageStatePath = StorageStatePath, UserAgent = UserAgent })
-            : await CreateContextFromCookiesAsync(browser);
-
-        var page = await context.NewPageAsync();
+        var page = await _context!.NewPageAsync();
 
         try
         {
@@ -91,8 +106,9 @@ public class Worker(ILogger<Worker> logger, IConfiguration configuration) : Back
         }
         finally
         {
-            await context.StorageStateAsync(new() { Path = StorageStatePath });
-            logger.LogInformation("Browser state saved to {Path}", StorageStatePath);
+            await page.CloseAsync();
+            await _context!.StorageStateAsync(new() { Path = StorageStatePath });
+            logger.LogInformation("State saved to {Path}", StorageStatePath);
         }
     }
 
